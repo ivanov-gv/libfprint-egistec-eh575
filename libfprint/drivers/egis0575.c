@@ -27,8 +27,6 @@ typedef enum { COMMAND_INIT, COMMAND_DC_READ, COMMAND_DC_WRITE, COMMAND_REARM } 
 struct _FpDeviceEgis0575
 {
   Eh575Device              parent;
-  GCancellable            *io_cancel;
-  gulong                   cancel_handler;
   guint                    timer;
   gboolean                 running, pending, activating, stopping, poisoned, wire_dirty;
   CommandMode              mode;
@@ -101,14 +99,8 @@ finish (FpDeviceEgis0575 *self, GError *error)
   self->running = FALSE;
   self->pending = FALSE;
   g_clear_handle_id (&self->timer, g_source_remove);
-  if (self->cancel_handler)
-    {
-      g_signal_handler_disconnect (fpi_device_get_cancellable (FP_DEVICE (self)), self->cancel_handler);
-      self->cancel_handler = 0;
-    }
-  g_clear_object (&self->io_cancel);
   /* An interrupted wire transaction may leave an ACK or image queued. */
-  if (self->wire_dirty || (error && error->domain != FP_DEVICE_RETRY))
+  if (self->wire_dirty)
     self->poisoned = TRUE;
   /* A profile is measured data, not queued USB state. Preserve it across
    * cancellation/suspend/transport errors; the next claim must initialize
@@ -136,17 +128,32 @@ static gboolean
 check_transfer (FpDeviceEgis0575 *self, GError *error)
 {
   self->pending = FALSE;
-  if (self->stopping || error)
+  if (error)
+    finish (self, error);
+  return !error;
+}
+
+/* Aborting a frame exchange halfway can leave the reader unresponsive until it
+ * loses power. Honour stop, cancellation and the scan deadline only between
+ * complete frames; each transfer has its own timeout.
+ */
+static gboolean
+stop_between_frames (FpDeviceEgis0575 *self)
+{
+  GError *error = NULL;
+
+  if (self->stopping)
     {
-      finish (self, error);
-      return FALSE;
+      finish (self, NULL);
+      return TRUE;
     }
-  if (g_get_monotonic_time () >= self->operation_deadline)
-    {
-      finish (self, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "EH575 scan deadline exceeded"));
-      return FALSE;
-    }
-  return TRUE;
+  if (g_cancellable_is_cancelled (fpi_device_get_cancellable (FP_DEVICE (self))))
+    error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "EH575 scan cancelled");
+  else if (g_get_monotonic_time () >= self->operation_deadline)
+    error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "EH575 scan deadline exceeded");
+  if (error)
+    finish (self, error);
+  return error != NULL;
 }
 
 static void
@@ -159,17 +166,8 @@ static void
 submit_transfer (FpDeviceEgis0575 *self, FpiUsbTransfer *transfer, guint timeout,
                  FpiUsbTransferCallback callback)
 {
-  gint64 remaining = self->operation_deadline - g_get_monotonic_time ();
-
-  if (remaining <= 0)
-    {
-      fpi_usb_transfer_unref (transfer);
-      finish (self, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "EH575 scan deadline exceeded"));
-      return;
-    }
   self->pending = TRUE;
-  fpi_usb_transfer_submit (transfer, MIN (timeout, MAX (1, remaining / 1000)),
-                           self->io_cancel, callback, NULL);
+  fpi_usb_transfer_submit (transfer, timeout, NULL, callback, NULL);
 }
 
 static gboolean
@@ -188,10 +186,7 @@ continue_frame (gpointer data)
   FpDeviceEgis0575 *self = data;
 
   self->timer = 0;
-  if (g_cancellable_is_cancelled (self->io_cancel))
-    finish (self, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "EH575 scan cancelled"));
-  else
-    start_frame (self);
+  start_frame (self);
   return G_SOURCE_REMOVE;
 }
 
@@ -240,7 +235,8 @@ drain_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer data, GError *error)
   if (check_transfer (self, error))
     {
       self->wire_dirty = FALSE;
-      process_frame (self);
+      if (!stop_between_frames (self))
+        process_frame (self);
     }
 }
 
@@ -292,7 +288,7 @@ trigger_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer data, GError *erro
   if (!check_transfer (self, error))
     return;
   self->frame_used = 0;
-  self->frame_deadline = MIN (self->operation_deadline, g_get_monotonic_time () + 1500000);
+  self->frame_deadline = g_get_monotonic_time () + 1500000;
   read_frame (self);
 }
 
@@ -331,6 +327,7 @@ command_reply_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer data, GError
       break;
 
     case COMMAND_DC_WRITE:
+      self->wire_dirty = FALSE;
       start_frame (self);
       break;
 
@@ -378,6 +375,8 @@ send_command (FpDeviceEgis0575 *self)
 static void
 start_frame (FpDeviceEgis0575 *self)
 {
+  if (stop_between_frames (self))
+    return;
   self->mode = COMMAND_REARM;
   self->command_index = 0;
   self->command = eh575_rearm_commands[0];
@@ -707,7 +706,6 @@ static void
 dev_activate (Eh575Device *dev)
 {
   FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
-  GCancellable *parent = fpi_device_get_cancellable (FP_DEVICE (dev));
 
   if (self->poisoned)
     {
@@ -733,10 +731,6 @@ dev_activate (Eh575Device *dev)
       self->calibration_candidate = eh575_calibration_compatible (&self->calibration, &self->calibration_identity);
     }
   self->operation_deadline = g_get_monotonic_time () + 30000000;
-  self->io_cancel = g_cancellable_new ();
-  self->cancel_handler = g_signal_connect_swapped (parent, "cancelled", G_CALLBACK (g_cancellable_cancel), self->io_cancel);
-  if (g_cancellable_is_cancelled (parent))
-    g_cancellable_cancel (self->io_cancel);
   self->mode = COMMAND_INIT;
   self->command_index = 0;
   self->command = eh575_init_commands[0];
@@ -755,16 +749,11 @@ dev_deactivate (Eh575Device *dev)
   FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
 
   self->stopping = TRUE;
-  g_clear_handle_id (&self->timer, g_source_remove);
-  if (self->io_cancel)
-    g_cancellable_cancel (self->io_cancel);
-  if (!self->pending)
-    {
-      if (self->running)
-        finish (self, NULL);
-      else
-        fpi_image_device_deactivate_complete (dev, NULL);
-    }
+  if (!self->running)
+    fpi_image_device_deactivate_complete (dev, NULL);
+  else if (!self->wire_dirty)
+    finish (self, NULL);
+  /* Otherwise the current frame completes first, see stop_between_frames(). */
 }
 
 static const FpIdEntry id_table[] = {

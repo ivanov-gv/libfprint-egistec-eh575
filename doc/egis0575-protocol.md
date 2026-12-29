@@ -33,12 +33,14 @@ monotonic 1500 ms deadline for the entire image, not per fragment. Do not pad
 truncated samples. After a complete image, drain an optional seven-byte ACK
 with a 20 ms timeout. Only timeout is an expected missing-ACK condition.
 
-Command transfers have 500 ms timeouts. Native activation has a 15 s deadline;
-each enrollment presentation has a 30 s bounded wait. Pending transfers use a
-per-activation cancellable linked to the caller's cancellation. Deactivation
-removes timers and cancels USB work; completion waits for its callback. A
-cancelled/inconsistent wire exchange requires close/reopen. No stream retries,
-firmware writes or speculative commands are used to recover it.
+Command transfers have 500 ms timeouts. Native activation has a 30 s deadline;
+each enrollment presentation has a 30 s bounded wait. The scan deadline,
+cancellation and deactivation take effect only between complete frames, and
+initialization runs to its end first. Aborting an exchange halfway can leave the
+reader timing out on every scan until it loses power. A transfer error or an
+inconsistent exchange requires close/reopen; a stop between frames does not. No
+stream retries, firmware writes or speculative commands are used to recover the
+reader.
 
 ## Exposure and contact
 

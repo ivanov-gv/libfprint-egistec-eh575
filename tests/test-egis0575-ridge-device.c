@@ -39,7 +39,6 @@ static GCancellable *cancel_enroll;
 typedef struct { FpiUsbTransfer        *transfer;
                  FpiUsbTransferCallback callback;
                  gpointer               data;
-                 GCancellable          *cancel;
 } Pending;
 
 static gboolean
@@ -51,11 +50,7 @@ fake_dispatch (gpointer data)
   GError *error = NULL;
 
   t->actual_length = t->length;
-  if (g_cancellable_is_cancelled (pending->cancel))
-    {
-      error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "Synthetic cancellation");
-    }
-  else if (t->endpoint == EH575_EP_OUT)
+  if (t->endpoint == EH575_EP_OUT)
     {
       if (t->buffer[4] == 0x61 && t->buffer[5] == 0x0f)
         register_dc = t->buffer[6];
@@ -102,7 +97,6 @@ fake_dispatch (gpointer data)
     }
   pending->callback (t, FP_DEVICE (self), pending->data, error);
   fpi_usb_transfer_unref (t);
-  g_object_unref (pending->cancel);
   g_free (pending);
   return G_SOURCE_REMOVE;
 }
@@ -112,7 +106,8 @@ fake_submit (FpiUsbTransfer *t, guint timeout, GCancellable *cancel, FpiUsbTrans
 {
   Pending *pending = g_new (Pending, 1);
 
-  *pending = (Pending){t, callback, data, g_object_ref (cancel)};
+  g_assert_null (cancel);
+  *pending = (Pending){t, callback, data};
   submitted++;
   g_idle_add (fake_dispatch, pending);
 }
@@ -184,7 +179,6 @@ assert_clean (FpDevice *dev)
   g_assert_false (self->running);
   g_assert_false (self->matching);
   g_assert_false (self->pending);
-  g_assert_null (self->io_cancel);
   g_assert_null (self->enrollment);
   g_assert_null (self->enroll_print);
   g_assert_null (self->capture_image);
@@ -333,6 +327,39 @@ test_cancel_early_contact (void)
   g_clear_error (&error);
   assert_clean (dev);
   early_contact = FALSE;
+  g_assert_true (fp_device_close_sync (dev, NULL, &error));
+}
+
+static gboolean
+expire_scan (gpointer data)
+{
+  FpDeviceEgis0575 *self = data;
+
+  if (!self->running || self->activating)
+    return G_SOURCE_CONTINUE;
+  self->operation_deadline = 0;
+  return G_SOURCE_REMOVE;
+}
+
+/* A scan that timed out between frames must not block the next one. */
+static void
+test_verify_after_deadline (void)
+{
+  g_autoptr(FpDevice) dev = new_device ();
+  g_autoptr(GError) error = NULL;
+  gboolean match;
+  wrong_finger = early_contact = FALSE;
+  g_autoptr(FpPrint) print = enroll (dev, NULL, &error);
+  g_assert_no_error (error);
+  g_timeout_add (1, expire_scan, dev);
+  g_assert_false (fp_device_verify_sync (dev, print, NULL, NULL, NULL, &match, NULL, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
+  g_clear_error (&error);
+  assert_clean (dev);
+  g_assert_true (fp_device_verify_sync (dev, print, NULL, NULL, NULL, &match, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_true (match);
+  assert_clean (dev);
   g_assert_true (fp_device_close_sync (dev, NULL, &error));
 }
 
@@ -624,6 +651,7 @@ main (int argc, char **argv)
   g_setenv ("FP_EH575_CALIBRATION_DIR", test_cache_directory, TRUE);
   g_test_add_func ("/egis0575-ridge/public-roundtrip-match-reject-cancel-reactivate", test_roundtrip);
   g_test_add_func ("/egis0575-ridge/cancel-enrollment-progress", test_cancel_enroll);
+  g_test_add_func ("/egis0575-ridge/verify-after-deadline", test_verify_after_deadline);
   g_test_add_func ("/egis0575-ridge/malformed-template-no-usb", test_malformed);
   g_test_add_func ("/egis0575-ridge/suspend-worker-resume-reactivate", test_suspend_worker);
   g_test_add_func ("/egis0575-ridge/early-contact-warm-match-reject-cold-lift", test_early_contact);

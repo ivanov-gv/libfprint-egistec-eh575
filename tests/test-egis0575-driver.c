@@ -31,18 +31,22 @@ static void test_retry (FpImageDevice *dev,
 #define fpi_image_device_report_finger_status test_finger
 #define fpi_image_device_image_captured test_image
 #define fpi_image_device_retry_scan test_retry
+/* Skip the pause between initialization commands; keep the frame timing. */
+#define g_timeout_add(delay, callback, data) g_timeout_add ((delay) == 2 ? 0 : (delay), callback, data)
 #include "egis0575.c"
+#undef g_timeout_add
 
 typedef enum { GOOD, BAD_ACK, TRUNCATED, OVERFLOW, CANCEL_CALIBRATION, CANCEL_COMPARISON, EARLY_FINGER,
                SETTLING_PRESS, EARLY_TIMEOUT } Scenario;
 static Scenario scenario;
 static GCancellable *parent_cancel;
 static FpiUsbTransfer *queued;
-static GCancellable *queued_cancel;
+static guint queued_timeout;
 static FpiUsbTransferCallback queued_cb;
 static gpointer queued_data;
 static guint activated, deactivated, errors, captured, submitted, frames;
 static guint active_frames, retries;
+static GError *last_error;
 static int dc;
 static int idle_bias;
 
@@ -61,7 +65,8 @@ test_submit (FpiUsbTransfer *transfer, guint timeout, GCancellable *cancel,
   queued = transfer;
   queued_cb = callback;
   queued_data = data;
-  queued_cancel = g_object_ref (cancel);
+  queued_timeout = timeout;
+  g_assert_null (cancel);
   submitted++;
 }
 
@@ -72,7 +77,8 @@ test_activate_complete (FpImageDevice *dev, GError *error)
   if (error)
     {
       errors++;
-      g_error_free (error);
+      g_clear_error (&last_error);
+      last_error = error;
     }
   else
     {
@@ -93,7 +99,8 @@ test_session_error (FpImageDevice *dev, GError *error)
 {
   g_assert_nonnull (error);
   errors++;
-  g_error_free (error);
+  g_clear_error (&last_error);
+  last_error = error;
   dev_change_state (dev, FPI_IMAGE_DEVICE_STATE_DEACTIVATING);
   dev_deactivate (dev);
 }
@@ -142,18 +149,11 @@ dispatch (FpDeviceEgis0575 *self)
 {
   FpiUsbTransfer *transfer = queued;
   FpiUsbTransferCallback callback = queued_cb;
-
-  g_autoptr(GCancellable) cancel = queued_cancel;
   gpointer data = queued_data;
   GError *error = NULL;
   queued = NULL;
-  queued_cancel = NULL;
   transfer->actual_length = transfer->length;
-  if (g_cancellable_is_cancelled (cancel))
-    {
-      error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "test cancellation");
-    }
-  else if (transfer->endpoint == EH575_EP_OUT)
+  if (transfer->endpoint == EH575_EP_OUT)
     {
       if (transfer->buffer[4] == 0x61 && transfer->buffer[5] == 0x0f)
         dc = transfer->buffer[6];
@@ -202,10 +202,7 @@ dispatch (FpDeviceEgis0575 *self)
       if (scenario == EARLY_TIMEOUT && frames == 2)
         self->operation_deadline = g_get_monotonic_time () + 1000;
       if (scenario == CANCEL_CALIBRATION && frames == 2)
-        {
-          g_cancellable_cancel (parent_cancel);
-          error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "cancel background calibration");
-        }
+        g_cancellable_cancel (parent_cancel);
     }
   callback (transfer, FP_DEVICE (self), data, error);
   fpi_usb_transfer_unref (transfer);
@@ -217,10 +214,22 @@ new_device (Scenario selected)
   scenario = selected;
   activated = deactivated = errors = captured = submitted = frames = 0;
   active_frames = retries = 0;
+  g_clear_error (&last_error);
   dc = 32;
   idle_bias = 0;
   parent_cancel = g_cancellable_new ();
   return g_object_new (fpi_device_egis0575_get_type (), NULL);
+}
+
+static void
+assert_full_timeout (void)
+{
+  if (queued->endpoint == EH575_EP_OUT || queued->length == 64)
+    g_assert_cmpuint (queued_timeout, ==, 500);
+  else if (queued->length == 512)
+    g_assert_cmpuint (queued_timeout, ==, 20);
+  else
+    g_assert_cmpuint (queued_timeout, >, 1000);
 }
 
 static void
@@ -238,7 +247,6 @@ run_until_stopped (FpDeviceEgis0575 *self)
   g_assert_false (self->running);
   g_assert_null (queued);
   g_assert_cmpuint (self->timer, ==, 0);
-  g_assert_null (self->io_cancel);
 }
 
 static void
@@ -251,7 +259,8 @@ test_failure (gconstpointer data)
   g_assert_cmpuint (activated, ==, 1);
   g_assert_cmpuint (errors, ==, 1);
   g_assert_cmpuint (captured, ==, 0);
-  g_assert_true (self->poisoned);
+  /* Only a broken exchange needs close/reopen; a stop between frames does not. */
+  g_assert_cmpint (self->poisoned, ==, scenario == BAD_ACK || scenario == TRUNCATED || scenario == OVERFLOW);
   g_object_unref (self);
   g_object_unref (parent_cancel);
 }
@@ -286,10 +295,82 @@ test_initial_cancel (void)
   dev_activate (FP_IMAGE_DEVICE (self));
   g_cancellable_cancel (parent_cancel);
   run_until_stopped (self);
-  g_assert_cmpuint (submitted, ==, 1);
+  /* Initialization is one exchange: it completes, then no frame is started. */
+  g_assert_cmpuint (submitted, >, 1);
+  g_assert_cmpuint (frames, ==, 0);
   g_assert_cmpuint (errors, ==, 1);
   g_object_unref (self);
   g_object_unref (parent_cancel);
+}
+
+typedef enum { STOP_DEADLINE, STOP_CANCEL, STOP_DEACTIVATE } Stop;
+
+/* Stop the scan at every transfer and timer wait, from the first command into
+ * live scanning. The reader must never see an abandoned exchange, and no
+ * transfer may get a shortened timeout.
+ */
+static void
+test_stop_between_frames (gconstpointer data)
+{
+  Stop stop = GPOINTER_TO_INT (data);
+  guint stop_at = 0, timer_stops = 0;
+  gboolean reached = TRUE;
+
+  while (reached)
+    {
+      FpDeviceEgis0575 *self = new_device (GOOD);
+      guint frames_at_stop = 0, step = 0;
+      reached = FALSE;
+      stop_at++;
+      dev_activate (FP_IMAGE_DEVICE (self));
+      while (self->running && (reached || active_frames < 2))
+        {
+          g_assert_true (queued || self->timer);
+          if (queued)
+            assert_full_timeout ();
+          if (++step == stop_at)
+            {
+              gboolean mid_exchange = self->wire_dirty;
+              timer_stops += !queued;
+              reached = TRUE;
+              frames_at_stop = frames;
+              if (stop == STOP_DEADLINE)
+                self->operation_deadline = 0;
+              else if (stop == STOP_CANCEL)
+                g_cancellable_cancel (parent_cancel);
+              else
+                dev_deactivate (FP_IMAGE_DEVICE (self));
+              /* Only an idle wire may stop at once. */
+              g_assert_true (self->running || !mid_exchange);
+            }
+          if (queued)
+            dispatch (self);
+          else if (self->running)
+            g_main_context_iteration (NULL, TRUE);
+        }
+      if (reached)
+        {
+          g_assert_null (queued);
+          g_assert_false (self->wire_dirty);
+          g_assert_cmpuint (self->timer, ==, 0);
+          g_assert_cmpuint (frames - frames_at_stop, <=, 1);
+          g_assert_cmpuint (errors, ==, stop == STOP_DEACTIVATE ? 0 : 1);
+          if (stop == STOP_DEADLINE)
+            g_assert_error (last_error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
+          else if (stop == STOP_CANCEL)
+            g_assert_error (last_error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+          g_assert_false (self->poisoned);
+        }
+      else
+        {
+          dev_deactivate (FP_IMAGE_DEVICE (self));
+          run_until_stopped (self);
+        }
+      g_object_unref (self);
+      g_object_unref (parent_cancel);
+    }
+  g_assert_cmpuint (stop_at, >, 100);
+  g_assert_cmpuint (timer_stops, >, 40);
 }
 
 static void
@@ -404,6 +485,9 @@ main (int argc, char **argv)
   g_test_add_data_func ("/egis0575/settling-press", GINT_TO_POINTER (SETTLING_PRESS), test_capture);
   g_test_add_data_func ("/egis0575/capture-cancel", GINT_TO_POINTER (CANCEL_COMPARISON), test_capture);
   g_test_add_func ("/egis0575/initial-cancel", test_initial_cancel);
+  g_test_add_data_func ("/egis0575/deadline-between-frames", GINT_TO_POINTER (STOP_DEADLINE), test_stop_between_frames);
+  g_test_add_data_func ("/egis0575/cancel-between-frames", GINT_TO_POINTER (STOP_CANCEL), test_stop_between_frames);
+  g_test_add_data_func ("/egis0575/deactivate-between-frames", GINT_TO_POINTER (STOP_DEACTIVATE), test_stop_between_frames);
   g_test_add_func ("/egis0575/clean-reactivation", test_clean_reactivation);
   g_test_add_func ("/egis0575/polling-policy", test_polling_policy);
   g_test_add_func ("/egis0575/cached-early-contact-restores-dc", test_cached_early_contact);

@@ -34,7 +34,7 @@ static gboolean wrong_finger;
 static gboolean early_contact;
 static guint calibration_frames, release_after;
 static int register_dc = 32;
-static gboolean bad_saved_frames, poor_saved_contact;
+static gboolean bad_saved_frames, poor_saved_contact, residue;
 static GCancellable *cancel_enroll;
 typedef struct { FpiUsbTransfer        *transfer;
                  FpiUsbTransferCallback callback;
@@ -86,7 +86,10 @@ fake_dispatch (gpointer data)
           value *= 0x7feb352dU;
           value ^= value >> 15;
           int bg = index % 7 < 3 ? 12 : -12;
-          t->buffer[i] = 128 + bg + (contact ? (int) (value % 121) - 60 : 0);
+          int ridge = (int) (value % 121) - 60;
+          t->buffer[i] = 128 + bg + (contact ? ridge : 0);
+          if (residue)
+            t->buffer[i] = 128 + bg + (contact ? (int) (index % EH575_WIDTH) * 84 / EH575_WIDTH - 42 : -ridge / 4);
           if (poor_saved_contact && contact && !self->activating && self->using_saved_calibration)
             t->buffer[i] = 128 + bg + (index < EH575_FRAME_SIZE * .15 ? (value & 1 ? 80 : -80) : 0);
           if (bad_saved_frames && !self->activating && self->using_saved_calibration &&
@@ -591,6 +594,36 @@ test_profile_quality_recovery (gconstpointer data)
   g_assert_true (fp_device_close_sync (dev, NULL, &error));
 }
 
+/* The enrolled ridges are only in the measured background, not in the touch. */
+static void
+test_background_residue (void)
+{
+  g_autoptr(FpDevice) dev = new_device ();
+  g_autoptr(GError) error = NULL;
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+  wrong_finger = early_contact = FALSE;
+  g_autoptr(FpPrint) print = enroll (dev, NULL, &error);
+  g_assert_no_error (error);
+  forget_calibration (self);
+  residue = TRUE;
+  gboolean match;
+  g_assert_false (fp_device_verify_sync (dev, print, NULL, NULL, NULL, &match, NULL, &error));
+  g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_CENTER_FINGER);
+  g_clear_error (&error);
+  assert_clean (dev);
+  /* The bad background is dropped as soon as it has been reused once. */
+  g_assert_false (fp_device_verify_sync (dev, print, NULL, NULL, NULL, &match, NULL, &error));
+  g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_REMOVE_FINGER);
+  g_clear_error (&error);
+  g_assert_false (self->calibration.valid);
+  assert_clean (dev);
+  residue = FALSE;
+  g_assert_true (fp_device_verify_sync (dev, print, NULL, NULL, NULL, &match, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_true (match);
+  g_assert_true (fp_device_close_sync (dev, NULL, &error));
+}
+
 static guint quality_retries;
 static void
 recovery_progress (FpDevice *dev, gint stage, FpPrint *print, gpointer data, GError *error)
@@ -660,6 +693,7 @@ main (int argc, char **argv)
   g_test_add_func ("/egis0575-ridge/persistent-profile-new-device-reset-match-reject-cancel", test_persistent_profile);
   g_test_add_data_func ("/egis0575-ridge/profile-raw-quality-lift-recovery", GINT_TO_POINTER (0), test_profile_quality_recovery);
   g_test_add_data_func ("/egis0575-ridge/profile-matcher-quality-lift-recovery", GINT_TO_POINTER (1), test_profile_quality_recovery);
+  g_test_add_func ("/egis0575-ridge/background-residue", test_background_residue);
   g_test_add_func ("/egis0575-ridge/profile-enrollment-quality-preserves-stages", test_profile_enroll_recovery);
   int status = g_test_run ();
   Eh575CalibrationIdentity id;

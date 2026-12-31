@@ -116,12 +116,18 @@ driver remains an `FpImageDevice` with unchanged NBIS settings.
 
 Host-side native OpenCV registration compares measured ridge detail rather than
 extracting minutiae. Rotation is bounded to 35 degrees, affine singular values
-to 0.80..1.20, anisotropy to 1.25 and determinant must be positive. Acceptance
+to 0.92..1.08, anisotropy to 1.08 and determinant must be positive. Acceptance
 requires at least three of five frames under one fitted transform to pass NCC
 >=0.85, both edge NCC >=0.70, three-region NCC >=0.70 and distinct-registration
-margin >=0.04. Overlap must be >=55%, or >=40% with stronger NCC/edge/regional
-values >=0.90/0.75/0.80. These are experimental policy values, not validated
-security guarantees; repeated ridge patterns must not establish identity.
+margin >=0.04. Overlap must be >=55%. Alignments that are too distorted to accept
+still count as competitors for the margin. These are experimental policy values,
+not validated security guarantees; repeated ridge patterns must not establish
+identity.
+
+Residue on the empty reader can end up in the measured background and then shows
+up inverted in every corrected image. The ridge detail of the image before
+subtraction must therefore correlate >=0.80 with the corrected ridge detail.
+Otherwise the touch counts as poor quality, in enrollment and verification alike.
 
 Templates use RAW libfprint data `(sa(ayay))`: a schema string `eh575-ridge-v1`
 and raw-median/background byte-array pairs. Require 6..24 touches, exactly 5356

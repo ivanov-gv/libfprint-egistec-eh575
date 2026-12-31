@@ -42,7 +42,7 @@ across reboot/resume; disagreement or failed image quality requires fresh calibr
 After upgrading from v1, one empty-start scan seeds v2, without re-enrollment.
 Missing/invalid-profile early contact
 requests remove-and-retry: lift briefly, then touch again in the same client request.
-Acquisition quality and matching thresholds are unchanged; test the update afresh.
+An update may change acquisition or matching; test it afresh.
 Test fprintd-verify with enrolled and non-enrolled fingers BEFORE locking.
 
 Rollback: sudo apt remove libfprint-eh575-experimental

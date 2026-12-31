@@ -46,6 +46,16 @@ cancelled (GCancellable *c)
   return c && g_cancellable_is_cancelled (c);
 }
 
+cv::Mat
+ridge_band (const cv::Mat &image)
+{
+  cv::Mat smooth, low;
+
+  cv::GaussianBlur (image, smooth, cv::Size (3, 3), .6);
+  cv::GaussianBlur (smooth, low, cv::Size (), 4);
+  return smooth - low;
+}
+
 bool
 prepare (const uint8_t *image, const uint8_t *background, Prepared &out)
 {
@@ -56,14 +66,12 @@ prepare (const uint8_t *image, const uint8_t *background, Prepared &out)
   cv::meanStdDev (raw, mean, deviation);
   if (deviation[0] < 20 || double (cv::countNonZero ((raw <= 2) | (raw >= 253))) / (W * H) > .05)
     return false;
-  cv::Mat difference, smooth, low, local, variance;
+  cv::Mat difference, local, variance;
   raw.convertTo (difference, CV_32F);
   cv::Mat bgfloat;
   bg.convertTo (bgfloat, CV_32F);
   difference -= bgfloat;
-  cv::GaussianBlur (difference, smooth, cv::Size (3, 3), .6);
-  cv::GaussianBlur (smooth, low, cv::Size (), 4);
-  out.ridge = smooth - low;
+  out.ridge = ridge_band (difference);
   cv::meanStdDev (out.ridge, mean, deviation);
   out.ridge /= std::max (deviation[0], 1.0);
   cv::GaussianBlur (difference, local, cv::Size (), 3);
@@ -91,6 +99,25 @@ ncc (const cv::Mat &a, const cv::Mat &b, const cv::Mat &mask)
     return 0;
   cv::Mat product = (a - ma[0]).mul (b - mb[0]);
   return cv::mean (product, mask)[0] / (da[0] * db[0]);
+}
+
+/* Residue in the background shows up inverted in every corrected image. The
+ * ridges of the image itself, before the background is subtracted, lack it.
+ */
+cv::Mat
+uncorrected_ridge (const uint8_t *image)
+{
+  cv::Mat raw;
+
+  cv::Mat (H, W, CV_8U, const_cast<uint8_t *> (image)).convertTo (raw, CV_32F);
+  return ridge_band (raw);
+}
+
+/* Average over the whole pad. A match also checks the area that matched. */
+bool
+mostly_uncorrected (const cv::Mat &uncorrected, const Prepared &prepared)
+{
+  return ncc (uncorrected, prepared.ridge, prepared.mask) >= .80;
 }
 
 Score
@@ -130,8 +157,8 @@ scores (const Prepared &probe, const Prepared &reference, const cv::Mat &transfo
   return s;
 }
 
-double
-coarse_correlation (const Prepared &probe, const Prepared &reference, const cv::Mat &transform)
+Score
+coarse_score (const Prepared &probe, const Prepared &reference, const cv::Mat &transform)
 {
   cv::Mat aligned, mask;
 
@@ -141,7 +168,7 @@ coarse_correlation (const Prepared &probe, const Prepared &reference, const cv::
   /* Coarse candidates are ranked ONLY by NCC. Edge/region corroboration is
    * still computed for every refined candidate and all five final frames.
    */
-  return ncc (aligned, reference.ridge, mask);
+  return {double (cv::countNonZero (mask)) / AREA, ncc (aligned, reference.ridge, mask), 0, 0};
 }
 
 bool
@@ -154,8 +181,8 @@ geometry (const cv::Mat &transform)
   cv::SVD::compute (linear, values);
   double large = values.at<double> (0), small = values.at<double> (1);
   double angle = std::atan2 (transform.at<double> (1, 0), transform.at<double> (0, 0)) * 180 / CV_PI;
-  return cv::determinant (linear) > 0 && small >= .80 && large <= 1.20 &&
-         large / small <= 1.25 && std::abs (angle) <= 35;
+  return cv::determinant (linear) > 0 && small >= .92 && large <= 1.08 &&
+         large / small <= 1.08 && std::abs (angle) <= 35;
 }
 
 double
@@ -274,7 +301,7 @@ registration (const Prepared &probe, const Prepared &reference,
    * once per comparison, never persist fingerprint-derived caches on disk.
    */
   if (rotations.empty ())
-    for (double scale : {.85, 1., 1.15})
+    for (double scale : {.95, 1., 1.05})
       for (int angle = -35; angle <= 35; angle += 5)
         {
           if (cancelled (cancel))
@@ -300,7 +327,7 @@ registration (const Prepared &probe, const Prepared &reference,
           cv::Mat shifted = rotated.transform.clone ();
           shifted.at<double> (0, 2) += position.x - 50;
           shifted.at<double> (1, 2) += position.y - 30;
-          candidates.push_back ({{0, coarse_correlation (probe, reference, shifted), 0, 0}, shifted});
+          candidates.push_back ({coarse_score (probe, reference, shifted), shifted});
           int left = std::max (0, position.x - 2), top = std::max (0, position.y - 2);
           cv::Rect region (left, top, std::min (peaks.cols, position.x + 3) - left,
                            std::min (peaks.rows, position.y + 3) - top);
@@ -340,19 +367,30 @@ registration (const Prepared &probe, const Prepared &reference,
           cv::invertAffineTransform (warp, transform);
           transform.convertTo (transform, CV_64F);
         } catch (const cv::Exception &) { /* Keep seed, never accept refinement failure alone. */ }
-      if (geometry (transform))
+      if (cv::checkRange (transform))
         refined.push_back ({scores (probe, reference, transform), transform});
     }
-  if (refined.empty ())
-    return false;
   std::sort (refined.begin (), refined.end (), [] (const Candidate &a, const Candidate &b) {
       return a.score.correlation > b.score.correlation;
     });
-  best = refined[0];
+  auto plausible = std::find_if (refined.begin (), refined.end (), [] (const Candidate &c) {
+      return geometry (c.transform);
+    });
+  if (plausible == refined.end ())
+    return false;
+  best = *plausible;
+  /* An alignment that is too distorted to accept still shows that the pattern
+   * is ambiguous. Coarse peaks are only accurate to a few pixels, so the nearby
+   * ones are the best alignment itself, not rivals.
+   */
   double competing = 0;
-  for (size_t i = 1; i < refined.size (); i++)
-    if (distance (refined[i].transform, best.transform) > 3)
-      competing = std::max (competing, refined[i].score.correlation);
+  auto compete = [&] (const std::vector<Candidate> &rivals, double nearby) {
+                   for (const Candidate &rival : rivals)
+                     if (rival.score.overlap >= .40 && distance (rival.transform, best.transform) > nearby)
+                       competing = std::max (competing, rival.score.correlation);
+                 };
+  compete (refined, 3);
+  compete (candidates, 8);
   margin = best.score.correlation - competing;
   return true;
 }
@@ -360,9 +398,7 @@ registration (const Prepared &probe, const Prepared &reference,
 bool
 sufficient (const Score &s, double margin)
 {
-  const bool area = s.overlap >= .55 || (s.overlap >= .40 && s.correlation >= .90 && s.edge >= .75 && s.regional >= .80);
-
-  return area && s.correlation >= .85 && s.edge >= .70 && s.regional >= .70 && margin >= .04;
+  return s.overlap >= .55 && s.correlation >= .85 && s.edge >= .70 && s.regional >= .70 && margin >= .04;
 }
 } // namespace
 
@@ -372,7 +408,8 @@ eh575_ridge_touch_usable (const Eh575RidgeTouch *touch)
   if (!touch)
     return FALSE;
   try { Prepared prepared;
-        return prepare (touch->image, touch->background, prepared);
+        return prepare (touch->image, touch->background, prepared) &&
+               mostly_uncorrected (uncorrected_ridge (touch->image), prepared);
     }
   catch (const std::exception &) { return FALSE;
     }
@@ -406,6 +443,12 @@ eh575_ridge_compare (const Eh575RidgeTouch *touches, unsigned int count, const E
           median[i] = values[2];
         }
       if (!prepare (median, probe->background, representative))
+        {
+          result.status = EH575_RIDGE_POOR_IMAGE;
+          return result;
+        }
+      const Prepared uncorrected {uncorrected_ridge (median), representative.mask};
+      if (!mostly_uncorrected (uncorrected.ridge, representative))
         {
           result.status = EH575_RIDGE_POOR_IMAGE;
           return result;
@@ -458,9 +501,12 @@ eh575_ridge_compare (const Eh575RidgeTouch *touches, unsigned int count, const E
           double margin;
           if (!registration (representative, reference, reference_parts[i], rotations, best, margin, cancel))
             continue;
+          /* The enrolled ridges must be in the image itself, where it matched. */
+          const Score image = scores (uncorrected, reference, best.transform);
           unsigned int matched = 0;
-          for (const Prepared &frame : frames)
-            matched += sufficient (scores (frame, reference, best.transform), margin);
+          if (image.correlation >= .80 && image.regional >= .65)
+            for (const Prepared &frame : frames)
+              matched += sufficient (scores (frame, reference, best.transform), margin);
           if (matched > result.matched_frames || (matched == result.matched_frames && best.score.correlation > result.correlation))
             {
               result.matched_frames = matched;

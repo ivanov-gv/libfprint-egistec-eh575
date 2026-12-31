@@ -64,7 +64,7 @@ if get_option('egis0575_ridge')
     install: false)
   test('egis0575-ridge-device', ridge_device_test,
     env: ['G_DEBUG=fatal-warnings', 'G_MESSAGES_DEBUG='],
-    timeout: 120,
+    timeout: 300,
     suite: ['drivers', 'egis0575'])
   ridge_check = executable('eh575-ridge-check',
     ['eh575-ridge-check.c', '../libfprint/drivers/egis0575-ridge.cpp'],

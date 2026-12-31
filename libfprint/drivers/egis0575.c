@@ -77,9 +77,17 @@ calibration_directory (FpDeviceEgis0575 *self)
          g_getenv ("FP_EH575_CALIBRATION_DIR") : NULL;
 }
 
+/* A finger that is just lifting still leaves a faint print. */
+static void
+wait_for_lift (FpDeviceEgis0575 *self)
+{
+  self->settle_until = g_get_monotonic_time () + 500000;
+}
+
 static void
 forget_calibration (FpDeviceEgis0575 *self)
 {
+  wait_for_lift (self);
   memset (&self->calibration, 0, sizeof self->calibration);
   self->calibration_candidate = FALSE;
   self->using_saved_calibration = FALSE;
@@ -431,13 +439,18 @@ calibrate_frame (FpDeviceEgis0575 *self)
       fp_dbg ("Saved calibration produced unusable readings; measuring a fresh empty reference");
       forget_calibration (self);
     }
-  if (eh575_deviation (self->frame, NULL) > 18)
+  /* An empty reader has little contrast and does not change within a burst. */
+  gboolean contact = eh575_deviation (self->frame, NULL) > 18 ||
+                     (self->sample_count > 2 && eh575_deviation (self->frame, self->samples[0]) > 6);
+  if (contact)
+    wait_for_lift (self);
+  if (contact || g_get_monotonic_time () < self->settle_until)
     {
       /* Do not measure exposure or a background from a finger. Restart the
        * complete empty burst after lift, without extending the deadline.
        */
       self->sample_count = 0;
-      if (!self->early_notified)
+      if (contact && !self->early_notified)
         {
           self->early_notified = TRUE;
           fp_dbg ("No usable calibration: lift finger briefly, then touch again");
@@ -517,14 +530,12 @@ reset_calibration_search (FpDeviceEgis0575 *self)
   self->best_distance = 256;
 }
 
-static gboolean
-recover_saved_calibration (FpDeviceEgis0575 *self)
+static void
+replace_calibration (FpDeviceEgis0575 *self)
 {
-  if (!self->using_saved_calibration || !self->running || self->stopping)
-    return FALSE;
   forget_calibration (self);
   self->early_notified = TRUE;
-  fp_dbg ("Saved calibration failed image quality; lift briefly for a fresh empty reference");
+  fp_dbg ("Calibration does not fit the reader; lift briefly for a fresh empty reference");
 #if EH575_EXPERIMENTAL_RIDGE
   if (self->action == FPI_DEVICE_ACTION_ENROLL)
     {
@@ -537,10 +548,18 @@ recover_saved_calibration (FpDeviceEgis0575 *self)
       fpi_device_report_finger_status (FP_DEVICE (self), FP_FINGER_STATUS_NONE);
       fpi_device_enroll_progress (FP_DEVICE (self), self->stages, NULL,
                                   fpi_device_retry_new (FP_DEVICE_RETRY_REMOVE_FINGER));
-      return TRUE;
+      return;
     }
 #endif
   fpi_image_device_retry_scan (EH575_DEVICE (self), FP_DEVICE_RETRY_REMOVE_FINGER);
+}
+
+static gboolean
+recover_saved_calibration (FpDeviceEgis0575 *self)
+{
+  if (!self->using_saved_calibration || !self->running || self->stopping)
+    return FALSE;
+  replace_calibration (self);
   return TRUE;
 }
 
@@ -628,6 +647,25 @@ process_frame (FpDeviceEgis0575 *self)
           self->operation_deadline = g_get_monotonic_time () + 30000000;
           fpi_image_device_report_finger_status (image_dev, FALSE);
         }
+#if EH575_EXPERIMENTAL_RIDGE
+      /* The reader looks empty but still counts as touched. Either the finger
+       * rests lightly, or one did during calibration and the background is
+       * wrong. Give it two seconds to lift before measuring again. Presses in
+       * between do not restart the count, or they could put it off forever.
+       */
+      if (present && eh575_calibration_empty (self->frame) && ++self->sample_count == 25)
+        {
+          if (self->stages < EH575_RIDGE_STAGES)
+            {
+              replace_calibration (self);
+            }
+          else
+            {
+              forget_calibration (self);
+              fpi_image_device_report_finger_status (image_dev, FALSE);
+            }
+        }
+#endif
     }
   if (!self->running)
     return;

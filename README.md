@@ -87,9 +87,11 @@ contrast or failed ridge image-quality checks invalidate a reused profile and
 request a lift. A successful idle-start reuse does not repeat the calibration
 search or update the background. Cancellation/suspend/USB errors do not erase a
 good measured profile, but dirty USB state still requires close/reopen. A normal
-`verify-no-match` never updates or deletes the profile, and no finger-present
-capture is used as a new empty reference. File checksums detect accidental damage;
-owner/permission checks protect local storage, not a certified biometric policy.
+`verify-no-match` never updates or deletes the profile. Frames with visible
+contact are never used as a new empty reference, but a faint finger that rests
+without moving can still be mistaken for an empty reader. File checksums detect
+accidental damage; owner/permission checks protect local storage, not a certified
+biometric policy.
 
 First use, a missing/invalid profile, or quality-triggered recovery still needs a
 brief empty-reader measurement. The old epoch-bound `EH575C1` files are not
@@ -123,8 +125,8 @@ background, enhances ridge detail, builds a contact mask and searches bounded
 rotation, translation, scale and affine alignments. It checks actual overlap,
 ridge correlation, edge detail, agreement across three regions and separation
 from competing alignments. The enrolled ridges must also show in the image before
-the background is subtracted, so that residue in the background cannot stand in
-for them. At least **three of the five frames must pass against one enrolled area
+the background is subtracted, so that residue in the background can hardly stand
+in for them. At least **three of the five frames must pass against one enrolled area
 under the same fitted transform**.
 
 A probe does not have to match every enrolled spot. Evidence cannot be pooled

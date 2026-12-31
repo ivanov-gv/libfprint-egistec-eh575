@@ -32,7 +32,13 @@ fast_timeout (guint delay, GSourceFunc callback, gpointer data)
 static guint submitted;
 static gboolean wrong_finger;
 static gboolean early_contact;
-static guint calibration_frames, release_after;
+static guint calibration_frames, release_after, lift_start, lift_frames;
+static gboolean lift_fades;
+static gint64 faint_until;
+static guint rest_frames, rest_left;
+static gboolean resting, rest_firmly;
+static guint press_every, waiting_frames;
+static gboolean pressing;
 static int register_dc = 32;
 static gboolean bad_saved_frames, poor_saved_contact, residue;
 static GCancellable *cancel_enroll;
@@ -72,12 +78,28 @@ fake_dispatch (gpointer data)
     {
       t->actual_length = self->frame_used ? 236 : 5120;
       gboolean contact = !self->activating && self->image_state != FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF;
-      if (self->activating && early_contact)
+      if (self->activating && (early_contact || lift_frames))
         {
           if (!self->frame_used)
             calibration_frames++;
-          contact = !release_after || calibration_frames <= release_after;
+          contact = early_contact && (!release_after || calibration_frames <= release_after);
         }
+      /* A lifting finger is too faint for contact, but not gone yet. */
+      int faint = 0;
+      if (self->activating && calibration_frames > lift_start && calibration_frames <= lift_start + lift_frames)
+        faint = lift_fades ? lift_start + lift_frames + 1 - calibration_frames : lift_frames;
+      else if (self->activating && g_get_monotonic_time () < faint_until)
+        faint = 1;
+      if (!self->frame_used)
+        resting = rest_left && self->image_state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF && rest_left--;
+      if (resting)
+        {
+          contact = rest_firmly;
+          faint = 1;
+        }
+      if (!self->frame_used)
+        pressing = press_every && self->image_state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_OFF && ++waiting_frames % press_every == 0;
+      contact |= pressing;
       for (gssize i = 0; i < t->actual_length; i++)
         {
           guint index = i + self->frame_used;
@@ -87,7 +109,7 @@ fake_dispatch (gpointer data)
           value ^= value >> 15;
           int bg = index % 7 < 3 ? 12 : -12;
           int ridge = (int) (value % 121) - 60;
-          t->buffer[i] = 128 + bg + (contact ? ridge : 0);
+          t->buffer[i] = 128 + bg + (contact ? ridge : faint ? ridge * faint / 3 / (int) MAX (lift_frames, 1) : 0);
           if (residue)
             t->buffer[i] = 128 + bg + (contact ? (int) (index % EH575_WIDTH) * 84 / EH575_WIDTH - 42 : -ridge / 4);
           if (poor_saved_contact && contact && !self->activating && self->using_saved_calibration)
@@ -594,7 +616,40 @@ test_profile_quality_recovery (gconstpointer data)
   g_assert_true (fp_device_close_sync (dev, NULL, &error));
 }
 
+/* Without a saved profile, a finger may lift during the very first burst. */
+static void
+test_fading_contact (void)
+{
+  g_autoptr(FpDevice) dev = new_device ();
+  g_autoptr(GError) error = NULL;
+  guint8 background[EH575_FRAME_SIZE];
+  for (guint i = 0; i < sizeof background; i++)
+    background[i] = 128 + (i % 7 < 3 ? 12 : -12);
+  wrong_finger = early_contact = FALSE;
+  lift_fades = TRUE;
+  lift_start = calibration_frames = 0;
+  lift_frames = 3;
+  g_autoptr(FpPrint) template = fp_print_new (dev);
+  g_object_ref_sink (template);
+  g_autoptr(FpPrint) print = fp_device_enroll_sync (dev, template, NULL, NULL, NULL, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (print);
+  g_assert_cmpfloat (eh575_deviation (FPI_DEVICE_EGIS0575 (dev)->calibration.bytes + 80, background), <, 1);
+  assert_clean (dev);
+  lift_fades = FALSE;
+  lift_frames = 0;
+  g_assert_true (fp_device_close_sync (dev, NULL, &error));
+}
+
 /* The enrolled ridges are only in the measured background, not in the touch. */
+static void
+residue_progress (FpDevice *dev, gint stage, FpPrint *print, gpointer data, GError *error)
+{
+  g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_CENTER_FINGER);
+  g_assert_cmpint (stage, ==, 0);
+  g_cancellable_cancel (data);
+}
+
 static void
 test_background_residue (void)
 {
@@ -617,6 +672,14 @@ test_background_residue (void)
   g_clear_error (&error);
   g_assert_false (self->calibration.valid);
   assert_clean (dev);
+  /* Nor may such a touch be enrolled. */
+  g_autoptr(GCancellable) cancel = g_cancellable_new ();
+  g_autoptr(FpPrint) template = fp_print_new (dev);
+  g_object_ref_sink (template);
+  g_assert_null (fp_device_enroll_sync (dev, template, cancel, residue_progress, cancel, &error));
+  g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_clear_error (&error);
+  assert_clean (dev);
   residue = FALSE;
   g_assert_true (fp_device_verify_sync (dev, print, NULL, NULL, NULL, &match, NULL, &error));
   g_assert_no_error (error);
@@ -626,12 +689,12 @@ test_background_residue (void)
 
 static guint quality_retries;
 static void
-recovery_progress (FpDevice *dev, gint stage, FpPrint *print, gpointer data, GError *error)
+recovery_progress (FpDevice *dev, gint stage, FpPrint *print, gpointer expected_stage, GError *error)
 {
   if (error)
     {
       g_assert_error (error, FP_DEVICE_RETRY, FP_DEVICE_RETRY_REMOVE_FINGER);
-      g_assert_cmpint (stage, ==, 3);
+      g_assert_cmpint (stage, ==, GPOINTER_TO_INT (expected_stage));
       quality_retries++;
     }
   else
@@ -654,17 +717,20 @@ test_profile_enroll_recovery (void)
   eh575_calibration_record (&self->calibration, &id, 32, background);
   wrong_finger = FALSE;
   early_contact = bad_saved_frames = TRUE;
-  release_after = 6;
+  release_after = lift_start = 6;
+  lift_frames = 8;
   calibration_frames = quality_retries = 0;
   g_autoptr(FpPrint) template = fp_print_new (dev);
   g_object_ref_sink (template);
-  g_autoptr(FpPrint) print = fp_device_enroll_sync (dev, template, NULL, recovery_progress, NULL, &error);
+  g_autoptr(FpPrint) print = fp_device_enroll_sync (dev, template, NULL, recovery_progress, GINT_TO_POINTER (3), &error);
   g_assert_no_error (error);
   g_assert_nonnull (print);
   g_assert_cmpuint (quality_retries, ==, 1);
   g_assert_cmpuint (self->stages, ==, EH575_RIDGE_STAGES);
   g_assert_true (self->calibration.valid);
+  g_assert_cmpfloat (eh575_deviation (self->calibration.bytes + 80, background), <, 1);
   assert_clean (dev);
+  lift_frames = 0;
   early_contact = bad_saved_frames = FALSE;
   release_after = 0;
   gboolean match;
@@ -672,6 +738,130 @@ test_profile_enroll_recovery (void)
   g_assert_no_error (error);
   g_assert_true (match);
   assert_clean (dev);
+  g_assert_true (fp_device_close_sync (dev, NULL, &error));
+}
+
+/* A faint finger lifts slowly after contact, or while a saved profile fails. */
+static void
+test_slow_lift (gconstpointer contact)
+{
+  g_autoptr(FpDevice) dev = new_device ();
+  g_autoptr(GError) error = NULL;
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+  guint8 background[EH575_FRAME_SIZE], other[EH575_FRAME_SIZE];
+  Eh575CalibrationIdentity id;
+  gboolean match;
+  wrong_finger = early_contact = FALSE;
+  g_autoptr(FpPrint) print = enroll (dev, NULL, &error);
+  g_assert_no_error (error);
+  memcpy (background, self->calibration.bytes + 80, sizeof background);
+  memset (&self->calibration, 0, sizeof self->calibration);
+  if (contact)
+    {
+      early_contact = self->early_notified = TRUE;
+      release_after = lift_start = 6;
+      lift_frames = 8;
+    }
+  else
+    {
+      g_assert_true (eh575_calibration_identity (&id, NULL));
+      for (guint i = 0; i < sizeof other; i++)
+        other[i] = 128 + (i % 2 ? 12 : -12);
+      eh575_calibration_record (&self->calibration, &id, 32, other);
+      g_assert_true (self->calibration.valid);
+      faint_until = g_get_monotonic_time () + 300000;
+    }
+  calibration_frames = 0;
+  g_assert_true (fp_device_verify_sync (dev, print, NULL, NULL, NULL, &match, NULL, &error));
+  g_assert_no_error (error);
+  g_assert_true (match);
+  g_assert_cmpfloat (eh575_deviation (self->calibration.bytes + 80, background), <, 1);
+  assert_clean (dev);
+  early_contact = FALSE;
+  release_after = lift_start = lift_frames = 0;
+  faint_until = 0;
+  g_assert_true (fp_device_close_sync (dev, NULL, &error));
+}
+
+static void
+last_stage_progress (FpDevice *dev, gint stage, FpPrint *print, gpointer data, GError *error)
+{
+  g_assert_no_error (error);
+  if (stage == EH575_RIDGE_STAGES)
+    for (guint i = 0; i < EH575_FRAME_SIZE; i++)
+      FPI_DEVICE_EGIS0575 (dev)->background[i] += i % 2 ? 12 : -12;
+}
+
+/* A faint finger rests on the reader during the whole calibration. Only the
+ * first lift shows that the background is wrong, even when short presses
+ * interrupt it.
+ */
+static void
+test_resting_finger (gconstpointer presses)
+{
+  g_autoptr(FpDevice) dev = new_device ();
+  g_autoptr(GError) error = NULL;
+  FpDeviceEgis0575 *self = FPI_DEVICE_EGIS0575 (dev);
+  guint8 background[EH575_FRAME_SIZE];
+  for (guint i = 0; i < sizeof background; i++)
+    background[i] = 128 + (i % 7 < 3 ? 12 : -12);
+  wrong_finger = early_contact = FALSE;
+  lift_start = calibration_frames = quality_retries = 0;
+  lift_frames = 4;
+  press_every = GPOINTER_TO_UINT (presses);
+  g_autoptr(FpPrint) template = fp_print_new (dev);
+  g_object_ref_sink (template);
+  g_autoptr(FpPrint) print = fp_device_enroll_sync (dev, template, NULL, recovery_progress, GINT_TO_POINTER (1), &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (print);
+  g_assert_cmpuint (quality_retries, ==, 1);
+  g_assert_cmpuint (self->stages, ==, EH575_RIDGE_STAGES);
+  g_assert_cmpfloat (eh575_deviation (self->calibration.bytes + 80, background), <, 1);
+  assert_clean (dev);
+  lift_frames = 0;
+  /* After the last touch there is nothing left to measure. */
+  g_autoptr(FpPrint) again = fp_print_new (dev);
+  g_object_ref_sink (again);
+  g_autoptr(FpPrint) complete = fp_device_enroll_sync (dev, again, NULL, last_stage_progress, NULL, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (complete);
+  g_assert_false (self->calibration.valid);
+  assert_clean (dev);
+  press_every = 0;
+  g_assert_true (fp_device_close_sync (dev, NULL, &error));
+}
+
+static void
+rest_progress (FpDevice *dev, gint stage, FpPrint *print, gpointer data, GError *error)
+{
+  g_assert_no_error (error);
+  rest_left = rest_frames;
+}
+
+/* A finger that stays on the reader after its touch was accepted, pressed or
+ * only just touching, is no reason to replace a good background.
+ */
+static void
+test_resting_after_touch (gconstpointer firmly)
+{
+  g_autoptr(FpDevice) dev = new_device ();
+  g_autoptr(GError) error = NULL;
+  guint8 background[EH575_FRAME_SIZE];
+  for (guint i = 0; i < sizeof background; i++)
+    background[i] = 128 + (i % 7 < 3 ? 12 : -12);
+  wrong_finger = early_contact = FALSE;
+  rest_firmly = firmly != NULL;
+  rest_frames = firmly ? 40 : 20;
+  g_autoptr(FpPrint) template = fp_print_new (dev);
+  g_object_ref_sink (template);
+  g_autoptr(FpPrint) print = fp_device_enroll_sync (dev, template, NULL, rest_progress, NULL, &error);
+  g_assert_no_error (error);
+  g_assert_nonnull (print);
+  g_assert_cmpuint (rest_left, ==, 0);
+  g_assert_cmpfloat (eh575_deviation (FPI_DEVICE_EGIS0575 (dev)->calibration.bytes + 80, background), <, 1);
+  assert_clean (dev);
+  rest_frames = 0;
+  rest_firmly = FALSE;
   g_assert_true (fp_device_close_sync (dev, NULL, &error));
 }
 
@@ -693,6 +883,13 @@ main (int argc, char **argv)
   g_test_add_func ("/egis0575-ridge/persistent-profile-new-device-reset-match-reject-cancel", test_persistent_profile);
   g_test_add_data_func ("/egis0575-ridge/profile-raw-quality-lift-recovery", GINT_TO_POINTER (0), test_profile_quality_recovery);
   g_test_add_data_func ("/egis0575-ridge/profile-matcher-quality-lift-recovery", GINT_TO_POINTER (1), test_profile_quality_recovery);
+  g_test_add_func ("/egis0575-ridge/fading-contact", test_fading_contact);
+  g_test_add_data_func ("/egis0575-ridge/slow-lift-after-contact", GINT_TO_POINTER (1), test_slow_lift);
+  g_test_add_data_func ("/egis0575-ridge/slow-lift-after-rejected-profile", GINT_TO_POINTER (0), test_slow_lift);
+  g_test_add_data_func ("/egis0575-ridge/resting-finger", GUINT_TO_POINTER (0), test_resting_finger);
+  g_test_add_data_func ("/egis0575-ridge/resting-finger-with-short-presses", GUINT_TO_POINTER (8), test_resting_finger);
+  g_test_add_data_func ("/egis0575-ridge/light-finger-after-touch", GINT_TO_POINTER (0), test_resting_after_touch);
+  g_test_add_data_func ("/egis0575-ridge/firm-finger-after-touch", GINT_TO_POINTER (1), test_resting_after_touch);
   g_test_add_func ("/egis0575-ridge/background-residue", test_background_residue);
   g_test_add_func ("/egis0575-ridge/profile-enrollment-quality-preserves-stages", test_profile_enroll_recovery);
   int status = g_test_run ();

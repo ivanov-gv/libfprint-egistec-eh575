@@ -50,7 +50,15 @@ measures three frames. Keep the reader empty. Search the range 0..63 toward
 mean 128 only when the initial mean lies outside 112..144 or clips. Remeasure
 the selected setting; require mean 96..160, frame deviation ≤18 and clipping
 ≤0.5%. Excess contrast during cold calibration resets the partial empty burst
-and waits for lift rather than learning a finger as an empty reference. In ridge
+and waits for lift rather than learning a finger as an empty reference. A finger
+that is just lifting can stay below that contrast limit. Measuring therefore
+starts 500 ms after the last contact or rejected profile at the earliest, and
+frames of one burst that differ by more than spatial RMS 6 count as contact. A
+faint finger that rests without moving still gets through. Enrollment notices it
+after the first lift: when 25 frames, about two seconds, look empty but do not
+fit the background, it calibrates again without losing accepted touches. The
+frames need not be consecutive. Until then short presses are ignored without a
+message. A finger that rests lightly for longer than that after a touch has the same effect. In ridge
 verify mode the first such contact returns REMOVE_FINGER (a retry, not a device
 error); stock fprintd restarts verification on the same D-Bus request. The restarted
 driver suppresses repeated retry reports until calibration completes. Enrollment
@@ -119,8 +127,9 @@ extracting minutiae. Rotation is bounded to 35 degrees, affine singular values
 to 0.92..1.08, anisotropy to 1.08 and determinant must be positive. Acceptance
 requires at least three of five frames under one fitted transform to pass NCC
 >=0.85, both edge NCC >=0.70, three-region NCC >=0.70 and distinct-registration
-margin >=0.04. Overlap must be >=55%. Alignments that are too distorted to accept
-still count as competitors for the margin. These are experimental policy values,
+margin >=0.04. Overlap must be >=55%. Alignments that are too distorted to
+accept still count as competitors for the margin, and so do coarse, unrefined
+alignments that are more than 8 px away. These are experimental policy values,
 not validated security guarantees; repeated ridge patterns must not establish
 identity.
 
@@ -128,6 +137,10 @@ Residue on the empty reader can end up in the measured background and then shows
 up inverted in every corrected image. The ridge detail of the image before
 subtraction must therefore correlate >=0.80 with the corrected ridge detail.
 Otherwise the touch counts as poor quality, in enrollment and verification alike.
+This is an average over the whole pad. A match also requires the image before
+subtraction to correlate >=0.80 with the enrolled ridge detail under the fitted
+transform, and >=0.65 in each of the three regions. Neither check tells a finger
+from a print that somebody left on the glass.
 
 Templates use RAW libfprint data `(sa(ayay))`: a schema string `eh575-ridge-v1`
 and raw-median/background byte-array pairs. Require 6..24 touches, exactly 5356
